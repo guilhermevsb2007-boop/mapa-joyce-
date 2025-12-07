@@ -1,0 +1,827 @@
+/*
+  Sistema de Gerenciamento de Biblioteca
+  Linguagem: C (padrão C99)
+  Autor: (Seu nome)
+  Data: (data)
+
+  Funcionalidades implementadas:
+  - Cadastro de livros, usuários
+  - Empréstimos: realizar, devolver, renovar
+  - Pesquisas por código, título, autor, matrícula, nome
+  - Listagem de empréstimos ativos
+  - Relatórios: livros mais emprestados, usuários com empréstimos em atraso
+  - Arquivos: salvar/carregar (livros.txt, usuarios.txt, emprestimos.txt)
+  - Backup automático dos arquivos ao salvar / inicializar
+  - Interface por menu e validação básica
+*/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define MAX_LIVROS 1000
+#define MAX_USUARIOS 500
+#define MAX_EMPRESTIMOS 2000
+
+/* -------------------- Tipos e Structs -------------------- */
+
+typedef struct {
+    int dia, mes, ano;
+} Data;
+
+typedef struct {
+    int codigo;                 // código do livro
+    char titulo[101];
+    char autor[81];
+    char editora[61];
+    int ano_publicacao;
+    int exemplares;             // total de exemplares
+    int disponiveis;            // exemplares disponíveis
+    int total_emprestimos;      // contador de quantas vezes foi emprestado
+    int ativo;                  // 1 = ativo, 0 = inativo/removido
+} Livro;
+
+typedef struct {
+    int matricula;
+    char nome[101];
+    char curso[51];
+    char telefone[16];
+    Data data_cadastro;
+    int ativo;                  // 1 = ativo, 0 = removido
+} Usuario;
+
+typedef struct {
+    int codigo_emprestimo;
+    int matricula_usuario;
+    int codigo_livro;
+    Data data_emprestimo;
+    Data data_prev_devolucao;
+    int status;                 // 1 = ativo, 0 = devolvido
+} Emprestimo;
+
+/* -------------------- Bancos em memória -------------------- */
+
+static Livro livros[MAX_LIVROS];
+static Usuario usuarios[MAX_USUARIOS];
+static Emprestimo emprestimos[MAX_EMPRESTIMOS];
+
+static int n_livros = 0;
+static int n_usuarios = 0;
+static int n_emprestimos = 0;
+
+static int prox_codigo_livro = 1;
+static int prox_matricula = 1;
+static int prox_codigo_emprestimo = 1;
+
+/* -------------------- Protótipos -------------------- */
+
+/* Inicialização e I/O */
+void inicializar_sistema(void);
+void carregar_arquivos(void);
+void salvar_arquivos(void);
+void backup_automatico(void);
+void copiar_arquivo(const char *origem, const char *destino);
+
+/* Utilitários de data */
+int eh_bissexto(int ano);
+int dias_no_mes(int mes, int ano);
+Data somar_dias(Data d, int dias);
+int comparar_datas(Data a, Data b);
+
+/* I/O seguro */
+void limpa_buffer(void);
+void ler_string(char *buffer, int tamanho);
+
+/* Funções de livro */
+void cadastrar_livro(void);
+void listar_livros(void);
+int encontrar_livro_por_codigo(int codigo);
+void pesquisar_livro_por_codigo(void);
+void pesquisar_livro_por_titulo_autor(void);
+void busca_avancada_livros(void);
+
+/* Funções de usuário */
+void cadastrar_usuario(void);
+void listar_usuarios(void);
+int encontrar_usuario_por_matricula(int matricula);
+void pesquisar_usuario_por_matricula(void);
+void pesquisar_usuario_por_nome(void);
+
+/* Funções de empréstimo */
+void realizar_emprestimo(void);
+void realizar_devolucao(void);
+void listar_emprestimos_ativos(void);
+void listar_todos_emprestimos(void);
+int encontrar_emprestimo_por_codigo(int codigo);
+void renovar_emprestimo(void);
+
+/* Relatórios avançados */
+void relatorio_mais_emprestados(void);
+void relatorio_usuarios_atrasados(void);
+
+/* Helpers para carregamento/salvamento de registros */
+void salvar_livro_arquivo(FILE *f, const Livro *l);
+void salvar_usuario_arquivo(FILE *f, const Usuario *u);
+void salvar_emprestimo_arquivo(FILE *f, const Emprestimo *e);
+
+/* -------------------- Implementações -------------------- */
+
+/* ---------- Utilitários de Data ---------- */
+
+int eh_bissexto(int ano) {
+    return (ano % 400 == 0) || (ano % 4 == 0 && ano % 100 != 0);
+}
+
+int dias_no_mes(int mes, int ano) {
+    switch (mes) {
+        case 1: case 3: case 5: case 7: case 8: case 10: case 12: return 31;
+        case 4: case 6: case 9: case 11: return 30;
+        case 2: return eh_bissexto(ano) ? 29 : 28;
+        default: return 30;
+    }
+}
+
+/* Soma dias (útil para prazo de devolução) */
+Data somar_dias(Data d, int dias) {
+    Data r = d;
+    r.dia += dias;
+    while (r.dia > dias_no_mes(r.mes, r.ano)) {
+        r.dia -= dias_no_mes(r.mes, r.ano);
+        r.mes++;
+        if (r.mes > 12) {
+            r.mes = 1;
+            r.ano++;
+        }
+    }
+    return r;
+}
+
+/* Comparação de datas: -1 if a<b, 0 if equal, 1 if a>b */
+int comparar_datas(Data a, Data b) {
+    if (a.ano < b.ano) return -1;
+    if (a.ano > b.ano) return 1;
+    if (a.mes < b.mes) return -1;
+    if (a.mes > b.mes) return 1;
+    if (a.dia < b.dia) return -1;
+    if (a.dia > b.dia) return 1;
+    return 0;
+}
+
+/* ---------- I/O seguro ---------- */
+
+void limpa_buffer(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF);
+}
+
+void ler_string(char *buffer, int tamanho) {
+    if (fgets(buffer, tamanho, stdin) == NULL) {
+        buffer[0] = '\0';
+        return;
+    }
+    size_t len = strlen(buffer);
+    if (len > 0 && buffer[len-1] == '\n') buffer[len-1] = '\0';
+}
+
+/* ---------- Carregamento/Salvamento e Backup ---------- */
+
+void copiar_arquivo(const char *origem, const char *destino) {
+    FILE *fo = fopen(origem, "rb");
+    if (!fo) return;
+    FILE *fd = fopen(destino, "wb");
+    if (!fd) { fclose(fo); return; }
+    char buf[4096];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), fo)) > 0) fwrite(buf, 1, r, fd);
+    fclose(fo); fclose(fd);
+}
+
+void backup_automatico(void) {
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&t);
+    char sufixo[64];
+    snprintf(sufixo, sizeof(sufixo), "%04d%02d%02d_%02d%02d%02d",
+             tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday,
+             tm->tm_hour, tm->tm_min, tm->tm_sec);
+
+    char destino[256];
+
+    snprintf(destino, sizeof(destino), "backup_livros_%s.txt", sufixo);
+    copiar_arquivo("livros.txt", destino);
+
+    snprintf(destino, sizeof(destino), "backup_usuarios_%s.txt", sufixo);
+    copiar_arquivo("usuarios.txt", destino);
+
+    snprintf(destino, sizeof(destino), "backup_emprestimos_%s.txt", sufixo);
+    copiar_arquivo("emprestimos.txt", destino);
+}
+
+/* Salva todos os registros nos arquivos correspondentes */
+void salvar_arquivos(void) {
+    FILE *f;
+    int i;
+
+    f = fopen("livros.txt", "w");
+    if (f) {
+        for (i = 0; i < n_livros; ++i) {
+            if (livros[i].ativo) salvar_livro_arquivo(f, &livros[i]);
+        }
+        fclose(f);
+    } else {
+        printf("Erro ao abrir 'livros.txt' para escrita.\n");
+    }
+
+    f = fopen("usuarios.txt", "w");
+    if (f) {
+        for (i = 0; i < n_usuarios; ++i) {
+            if (usuarios[i].ativo) salvar_usuario_arquivo(f, &usuarios[i]);
+        }
+        fclose(f);
+    } else {
+        printf("Erro ao abrir 'usuarios.txt' para escrita.\n");
+    }
+
+    f = fopen("emprestimos.txt", "w");
+    if (f) {
+        for (i = 0; i < n_emprestimos; ++i) {
+            if (emprestimos[i].status != -1) salvar_emprestimo_arquivo(f, &emprestimos[i]);
+        }
+        fclose(f);
+    } else {
+        printf("Erro ao abrir 'emprestimos.txt' para escrita.\n");
+    }
+
+    backup_automatico();
+}
+
+/* Parsers simples para carregar arquivos; usa formatação "pipe-separated" */
+void carregar_arquivos(void) {
+    FILE *f;
+    char linha[512];
+
+    /* Carrega livros */
+    f = fopen("livros.txt", "r");
+    if (f) {
+        while (fgets(linha, sizeof(linha), f)) {
+            Livro l;
+            // Formato: codigo|titulo|autor|editora|ano|exemplares|disponiveis|total_emprestimos
+            if (sscanf(linha, "%d|%100[^|]|%80[^|]|%60[^|]|%d|%d|%d|%d",
+                       &l.codigo, l.titulo, l.autor, l.editora,
+                       &l.ano_publicacao, &l.exemplares, &l.disponiveis, &l.total_emprestimos) == 8) {
+                l.ativo = 1;
+                if (n_livros < MAX_LIVROS) livros[n_livros++] = l;
+                if (l.codigo >= prox_codigo_livro) prox_codigo_livro = l.codigo + 1;
+            }
+        }
+        fclose(f);
+    }
+
+    /* Carrega usuarios */
+    f = fopen("usuarios.txt", "r");
+    if (f) {
+        while (fgets(linha, sizeof(linha), f)) {
+            Usuario u;
+            // Formato: matricula|nome|curso|telefone|dia|mes|ano
+            if (sscanf(linha, "%d|%100[^|]|%50[^|]|%15[^|]|%d|%d|%d",
+                       &u.matricula, u.nome, u.curso, u.telefone,
+                       &u.data_cadastro.dia, &u.data_cadastro.mes, &u.data_cadastro.ano) == 7) {
+                u.ativo = 1;
+                if (n_usuarios < MAX_USUARIOS) usuarios[n_usuarios++] = u;
+                if (u.matricula >= prox_matricula) prox_matricula = u.matricula + 1;
+            }
+        }
+        fclose(f);
+    }
+
+    /* Carrega emprestimos */
+    f = fopen("emprestimos.txt", "r");
+    if (f) {
+        while (fgets(linha, sizeof(linha), f)) {
+            Emprestimo e;
+            // Formato: codigo|matricula|codigo_livro|d_emp|m_emp|a_emp|d_prev|m_prev|a_prev|status
+            int status;
+            if (sscanf(linha, "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+                       &e.codigo_emprestimo, &e.matricula_usuario, &e.codigo_livro,
+                       &e.data_emprestimo.dia, &e.data_emprestimo.mes, &e.data_emprestimo.ano,
+                       &e.data_prev_devolucao.dia, &e.data_prev_devolucao.mes, &e.data_prev_devolucao.ano,
+                       &status) == 10) {
+                e.status = status;
+                if (n_emprestimos < MAX_EMPRESTIMOS) emprestimos[n_emprestimos++] = e;
+                if (e.codigo_emprestimo >= prox_codigo_emprestimo) prox_codigo_emprestimo = e.codigo_emprestimo + 1;
+            }
+        }
+        fclose(f);
+    }
+}
+
+/* Helpers de salvamento por registro */
+void salvar_livro_arquivo(FILE *f, const Livro *l) {
+    fprintf(f, "%d|%s|%s|%s|%d|%d|%d|%d\n",
+            l->codigo, l->titulo, l->autor, l->editora,
+            l->ano_publicacao, l->exemplares, l->disponiveis, l->total_emprestimos);
+}
+
+void salvar_usuario_arquivo(FILE *f, const Usuario *u) {
+    fprintf(f, "%d|%s|%s|%s|%d|%d|%d\n",
+            u->matricula, u->nome, u->curso, u->telefone,
+            u->data_cadastro.dia, u->data_cadastro.mes, u->data_cadastro.ano);
+}
+
+void salvar_emprestimo_arquivo(FILE *f, const Emprestimo *e) {
+    fprintf(f, "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n",
+            e->codigo_emprestimo, e->matricula_usuario, e->codigo_livro,
+            e->data_emprestimo.dia, e->data_emprestimo.mes, e->data_emprestimo.ano,
+            e->data_prev_devolucao.dia, e->data_prev_devolucao.mes, e->data_prev_devolucao.ano,
+            e->status);
+}
+
+/* Inicialização do sistema: limpa arrays e carrega arquivos */
+void inicializar_sistema(void) {
+    int i;
+    for (i = 0; i < MAX_LIVROS; ++i) livros[i].ativo = 0;
+    for (i = 0; i < MAX_USUARIOS; ++i) usuarios[i].ativo = 0;
+    for (i = 0; i < MAX_EMPRESTIMOS; ++i) emprestimos[i].status = -1;
+    n_livros = n_usuarios = n_emprestimos = 0;
+    prox_codigo_livro = 1; prox_matricula = 1; prox_codigo_emprestimo = 1;
+
+    carregar_arquivos();
+    backup_automatico();
+}
+
+/* ---------- Funções de Livro ---------- */
+
+void cadastrar_livro(void) {
+    if (n_livros >= MAX_LIVROS) { printf("Capacidade máxima de livros atingida.\n"); return; }
+
+    Livro l;
+    l.codigo = prox_codigo_livro++;
+    printf("Cadastro de Livro (código: %d)\n", l.codigo);
+    printf("Título: "); ler_string(l.titulo, sizeof(l.titulo));
+    printf("Autor: "); ler_string(l.autor, sizeof(l.autor));
+    printf("Editora: "); ler_string(l.editora, sizeof(l.editora));
+    printf("Ano de publicação: ");
+    while (scanf("%d", &l.ano_publicacao) != 1) { printf("Entrada inválida. Digite o ano: "); limpa_buffer(); }
+    limpa_buffer();
+    printf("Número de exemplares: ");
+    while (scanf("%d", &l.exemplares) != 1 || l.exemplares < 0) { printf("Entrada inválida. Digite num. exemplares (>=0): "); limpa_buffer(); }
+    limpa_buffer();
+
+    l.disponiveis = l.exemplares;
+    l.total_emprestimos = 0;
+    l.ativo = 1;
+    livros[n_livros++] = l;
+
+    salvar_arquivos();
+    printf("Livro cadastrado com sucesso.\n");
+}
+
+void listar_livros(void) {
+    int i, achou = 0;
+    printf("----- LISTA DE LIVROS -----\n");
+    for (i = 0; i < n_livros; ++i) {
+        if (!livros[i].ativo) continue;
+        Livro *l = &livros[i];
+        printf("Código: %d | Título: %s | Autor: %s | Editora: %s | Ano: %d | Exemplares: %d | Disponíveis: %d | Emprestado(s): %d\n",
+               l->codigo, l->titulo, l->autor, l->editora, l->ano_publicacao, l->exemplares, l->disponiveis, l->total_emprestimos);
+        achou = 1;
+    }
+    if (!achou) printf("Nenhum livro cadastrado.\n");
+}
+
+/* Busca case-insensitive simples (retorna 1 se substring encontrada) */
+int contains_case_insensitive(const char *str, const char *substr) {
+    if (!substr || !*substr) return 1; // empty substr matches
+    size_t n = strlen(str), m = strlen(substr);
+    if (m > n) return 0;
+    for (size_t i = 0; i + m <= n; ++i) {
+        int ok = 1;
+        for (size_t j = 0; j < m; ++j) {
+            char a = str[i+j], b = substr[j];
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+int encontrar_livro_por_codigo(int codigo) {
+    for (int i = 0; i < n_livros; ++i)
+        if (livros[i].ativo && livros[i].codigo == codigo) return i;
+    return -1;
+}
+
+void pesquisar_livro_por_codigo(void) {
+    int codigo;
+    printf("Digite o código do livro: ");
+    if (scanf("%d", &codigo) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx = encontrar_livro_por_codigo(codigo);
+    if (idx == -1) { printf("Livro não encontrado.\n"); return; }
+    Livro *l = &livros[idx];
+    printf("Código: %d\nTítulo: %s\nAutor: %s\nEditora: %s\nAno: %d\nExemplares: %d\nDisponíveis: %d\n",
+           l->codigo, l->titulo, l->autor, l->editora, l->ano_publicacao, l->exemplares, l->disponiveis);
+}
+
+void pesquisar_livro_por_titulo_autor(void) {
+    char termo[101];
+    printf("Digite parte do título ou autor: ");
+    ler_string(termo, sizeof(termo));
+    int achou = 0;
+    for (int i = 0; i < n_livros; ++i) {
+        if (!livros[i].ativo) continue;
+        if (contains_case_insensitive(livros[i].titulo, termo) || contains_case_insensitive(livros[i].autor, termo)) {
+            Livro *l = &livros[i];
+            printf("Código: %d | Título: %s | Autor: %s | Disponíveis: %d\n",
+                   l->codigo, l->titulo, l->autor, l->disponiveis);
+            achou = 1;
+        }
+    }
+    if (!achou) printf("Nenhum livro encontrado com '%s'.\n", termo);
+}
+
+void busca_avancada_livros(void) {
+    char titulo[101], autor[81], editora[61];
+    char entrada[64];
+    int ano_min = -10000, ano_max = 10000;
+
+    printf("Busca avançada (deixe vazio para ignorar um critério)\n");
+    printf("Título (parte): "); ler_string(titulo, sizeof(titulo));
+    printf("Autor (parte): "); ler_string(autor, sizeof(autor));
+    printf("Editora (parte): "); ler_string(editora, sizeof(editora));
+    printf("Ano mínimo (ou ENTER): ");
+    if (fgets(entrada, sizeof(entrada), stdin) && strcmp(entrada, "\n") != 0) ano_min = atoi(entrada);
+    printf("Ano máximo (ou ENTER): ");
+    if (fgets(entrada, sizeof(entrada), stdin) && strcmp(entrada, "\n") != 0) ano_max = atoi(entrada);
+
+    int achou = 0;
+    for (int i = 0; i < n_livros; ++i) {
+        if (!livros[i].ativo) continue;
+        Livro *l = &livros[i];
+        if (strlen(titulo) > 0 && !contains_case_insensitive(l->titulo, titulo)) continue;
+        if (strlen(autor) > 0 && !contains_case_insensitive(l->autor, autor)) continue;
+        if (strlen(editora) > 0 && !contains_case_insensitive(l->editora, editora)) continue;
+        if (l->ano_publicacao < ano_min || l->ano_publicacao > ano_max) continue;
+        printf("Código: %d | Título: %s | Autor: %s | Editora: %s | Ano: %d | Disponíveis: %d\n",
+               l->codigo, l->titulo, l->autor, l->editora, l->ano_publicacao, l->disponiveis);
+        achou = 1;
+    }
+    if (!achou) printf("Nenhum livro corresponde aos critérios.\n");
+}
+
+/* ---------- Funções de Usuário ---------- */
+
+void cadastrar_usuario(void) {
+    if (n_usuarios >= MAX_USUARIOS) { printf("Capacidade máxima de usuários atingida.\n"); return; }
+
+    Usuario u;
+    u.matricula = prox_matricula++;
+    printf("Cadastro de Usuário (matrícula: %d)\n", u.matricula);
+    printf("Nome completo: "); ler_string(u.nome, sizeof(u.nome));
+    printf("Curso: "); ler_string(u.curso, sizeof(u.curso));
+    printf("Telefone: "); ler_string(u.telefone, sizeof(u.telefone));
+    printf("Data de cadastro (dia mes ano): ");
+    while (scanf("%d %d %d", &u.data_cadastro.dia, &u.data_cadastro.mes, &u.data_cadastro.ano) != 3) {
+        printf("Entrada inválida. Digite: dia mes ano\n");
+        limpa_buffer();
+    }
+    limpa_buffer();
+    u.ativo = 1;
+    usuarios[n_usuarios++] = u;
+
+    salvar_arquivos();
+    printf("Usuário cadastrado com sucesso.\n");
+}
+
+void listar_usuarios(void) {
+    int achou = 0;
+    printf("----- LISTA DE USUÁRIOS -----\n");
+    for (int i = 0; i < n_usuarios; ++i) {
+        if (!usuarios[i].ativo) continue;
+        Usuario *u = &usuarios[i];
+        printf("Matrícula: %d | Nome: %s | Curso: %s | Telefone: %s | Data cadastro: %02d/%02d/%04d\n",
+               u->matricula, u->nome, u->curso, u->telefone,
+               u->data_cadastro.dia, u->data_cadastro.mes, u->data_cadastro.ano);
+        achou = 1;
+    }
+    if (!achou) printf("Nenhum usuário cadastrado.\n");
+}
+
+int encontrar_usuario_por_matricula(int matricula) {
+    for (int i = 0; i < n_usuarios; ++i)
+        if (usuarios[i].ativo && usuarios[i].matricula == matricula) return i;
+    return -1;
+}
+
+void pesquisar_usuario_por_matricula(void) {
+    int m;
+    printf("Digite a matrícula: ");
+    if (scanf("%d", &m) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx = encontrar_usuario_por_matricula(m);
+    if (idx == -1) { printf("Usuário não encontrado.\n"); return; }
+    Usuario *u = &usuarios[idx];
+    printf("Matrícula: %d\nNome: %s\nCurso: %s\nTelefone: %s\nData cadastro: %02d/%02d/%04d\n",
+           u->matricula, u->nome, u->curso, u->telefone,
+           u->data_cadastro.dia, u->data_cadastro.mes, u->data_cadastro.ano);
+}
+
+void pesquisar_usuario_por_nome(void) {
+    char termo[101];
+    printf("Digite parte do nome: ");
+    ler_string(termo, sizeof(termo));
+    int achou = 0;
+    for (int i = 0; i < n_usuarios; ++i) {
+        if (!usuarios[i].ativo) continue;
+        if (contains_case_insensitive(usuarios[i].nome, termo)) {
+            Usuario *u = &usuarios[i];
+            printf("Matrícula: %d | Nome: %s | Curso: %s\n", u->matricula, u->nome, u->curso);
+            achou = 1;
+        }
+    }
+    if (!achou) printf("Nenhum usuário encontrado com '%s'.\n", termo);
+}
+
+/* ---------- Funções de Empréstimo ---------- */
+
+int encontrar_emprestimo_por_codigo(int codigo) {
+    for (int i = 0; i < n_emprestimos; ++i)
+        if (emprestimos[i].codigo_emprestimo == codigo) return i;
+    return -1;
+}
+
+void realizar_emprestimo(void) {
+    if (n_emprestimos >= MAX_EMPRESTIMOS) { printf("Capacidade máxima de empréstimos atingida.\n"); return; }
+
+    int matricula, codigo_livro;
+    printf("Realizar Empréstimo\n");
+    printf("Matrícula do usuário: ");
+    if (scanf("%d", &matricula) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx_u = encontrar_usuario_por_matricula(matricula);
+    if (idx_u == -1) { printf("Usuário não encontrado.\n"); return; }
+
+    printf("Código do livro: ");
+    if (scanf("%d", &codigo_livro) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx_l = encontrar_livro_por_codigo(codigo_livro);
+    if (idx_l == -1) { printf("Livro não encontrado.\n"); return; }
+
+    if (livros[idx_l].disponiveis <= 0) { printf("Não há exemplares disponíveis deste livro.\n"); return; }
+
+    Emprestimo e;
+    e.codigo_emprestimo = prox_codigo_emprestimo++;
+    e.matricula_usuario = matricula;
+    e.codigo_livro = codigo_livro;
+
+    printf("Data do empréstimo (dia mes ano): ");
+    while (scanf("%d %d %d", &e.data_emprestimo.dia, &e.data_emprestimo.mes, &e.data_emprestimo.ano) != 3) {
+        printf("Entrada inválida. Digite: dia mes ano\n");
+        limpa_buffer();
+    }
+    limpa_buffer();
+
+    e.data_prev_devolucao = somar_dias(e.data_emprestimo, 7);
+    e.status = 1; // ativo
+
+    emprestimos[n_emprestimos++] = e;
+
+    livros[idx_l].disponiveis--;
+    livros[idx_l].total_emprestimos++;
+
+    salvar_arquivos();
+    printf("Empréstimo registrado. Código do empréstimo: %d\n", e.codigo_emprestimo);
+    printf("Data prevista de devolução: %02d/%02d/%04d\n",
+           e.data_prev_devolucao.dia, e.data_prev_devolucao.mes, e.data_prev_devolucao.ano);
+}
+
+void realizar_devolucao(void) {
+    int codigo;
+    printf("Devolução - digite o código do empréstimo: ");
+    if (scanf("%d", &codigo) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx = encontrar_emprestimo_por_codigo(codigo);
+    if (idx == -1) { printf("Empréstimo não encontrado.\n"); return; }
+    Emprestimo *e = &emprestimos[idx];
+    if (e->status == 0) { printf("Empréstimo já devolvido.\n"); return; }
+
+    int idx_l = encontrar_livro_por_codigo(e->codigo_livro);
+    if (idx_l != -1) livros[idx_l].disponiveis++;
+
+    e->status = 0; // devolvido
+    salvar_arquivos();
+    printf("Devolução registrada com sucesso.\n");
+}
+
+void listar_emprestimos_ativos(void) {
+    int achou = 0;
+    printf("----- EMPRÉSTIMOS ATIVOS -----\n");
+    for (int i = 0; i < n_emprestimos; ++i) {
+        Emprestimo *e = &emprestimos[i];
+        if (e->status != 1) continue;
+        int idx_u = encontrar_usuario_por_matricula(e->matricula_usuario);
+        int idx_l = encontrar_livro_por_codigo(e->codigo_livro);
+        printf("Código Empréstimo: %d | Usuário: %d (%s) | Livro: %d (%s) | Data empréstimo: %02d/%02d/%04d | Prev. devolução: %02d/%02d/%04d\n",
+               e->codigo_emprestimo,
+               e->matricula_usuario,
+               idx_u != -1 ? usuarios[idx_u].nome : "Usuário removido",
+               e->codigo_livro,
+               idx_l != -1 ? livros[idx_l].titulo : "Livro removido",
+               e->data_emprestimo.dia, e->data_emprestimo.mes, e->data_emprestimo.ano,
+               e->data_prev_devolucao.dia, e->data_prev_devolucao.mes, e->data_prev_devolucao.ano);
+        achou = 1;
+    }
+    if (!achou) printf("Nenhum empréstimo ativo.\n");
+}
+
+void listar_todos_emprestimos(void) {
+    int achou = 0;
+    printf("----- TODOS OS EMPRÉSTIMOS -----\n");
+    for (int i = 0; i < n_emprestimos; ++i) {
+        Emprestimo *e = &emprestimos[i];
+        if (e->status == -1) continue;
+        int idx_u = encontrar_usuario_por_matricula(e->matricula_usuario);
+        int idx_l = encontrar_livro_por_codigo(e->codigo_livro);
+        printf("Código Empréstimo: %d | Usuário: %d (%s) | Livro: %d (%s) | Data empréstimo: %02d/%02d/%04d | Prev. devolução: %02d/%02d/%04d | Status: %s\n",
+               e->codigo_emprestimo,
+               e->matricula_usuario,
+               idx_u != -1 ? usuarios[idx_u].nome : "Usuário removido",
+               e->codigo_livro,
+               idx_l != -1 ? livros[idx_l].titulo : "Livro removido",
+               e->data_emprestimo.dia, e->data_emprestimo.mes, e->data_emprestimo.ano,
+               e->data_prev_devolucao.dia, e->data_prev_devolucao.mes, e->data_prev_devolucao.ano,
+               e->status == 1 ? "Ativo" : "Devolvido");
+        achou = 1;
+    }
+    if (!achou) printf("Nenhum registro de empréstimo.\n");
+}
+
+void renovar_emprestimo(void) {
+    int codigo;
+    printf("Renovação - digite o código do empréstimo: ");
+    if (scanf("%d", &codigo) != 1) { limpa_buffer(); printf("Entrada inválida.\n"); return; }
+    limpa_buffer();
+    int idx = encontrar_emprestimo_por_codigo(codigo);
+    if (idx == -1) { printf("Empréstimo não encontrado.\n"); return; }
+    Emprestimo *e = &emprestimos[idx];
+    if (e->status != 1) { printf("Só é possível renovar empréstimos ativos.\n"); return; }
+    e->data_prev_devolucao = somar_dias(e->data_prev_devolucao, 7);
+    salvar_arquivos();
+    printf("Renovação efetuada. Nova data prevista: %02d/%02d/%04d\n",
+           e->data_prev_devolucao.dia, e->data_prev_devolucao.mes, e->data_prev_devolucao.ano);
+}
+
+/* ---------- Relatórios Avançados ---------- */
+
+void relatorio_mais_emprestados(void) {
+    if (n_livros == 0) { printf("Nenhum livro cadastrado.\n"); return; }
+    int indices[MAX_LIVROS];
+    int total = 0;
+    for (int i = 0; i < n_livros; ++i) {
+        if (!livros[i].ativo) continue;
+        indices[total++] = i;
+    }
+    // Ordena indices por total_emprestimos desc (simples bubble para clareza)
+    for (int i = 0; i < total-1; ++i)
+        for (int j = 0; j < total-1-i; ++j)
+            if (livros[indices[j]].total_emprestimos < livros[indices[j+1]].total_emprestimos) {
+                int tmp = indices[j]; indices[j] = indices[j+1]; indices[j+1] = tmp;
+            }
+
+    printf("----- RELATÓRIO: LIVROS MAIS EMPRESTADOS -----\n");
+    int mostrados = 0;
+    for (int i = 0; i < total && mostrados < 10; ++i) {
+        Livro *l = &livros[indices[i]];
+        printf("%d) Código: %d | Título: %s | Autor: %s | Empréstimos: %d\n",
+               mostrados+1, l->codigo, l->titulo, l->autor, l->total_emprestimos);
+        mostrados++;
+    }
+    if (mostrados == 0) printf("Nenhum empréstimo registrado.\n");
+}
+
+void relatorio_usuarios_atrasados(void) {
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&t);
+    Data hoje = { tm->tm_mday, tm->tm_mon+1, tm->tm_year+1900 };
+    int achou = 0;
+    printf("----- RELATÓRIO: USUÁRIOS COM EMPRÉSTIMOS EM ATRASO (hoje %02d/%02d/%04d) -----\n",
+           hoje.dia, hoje.mes, hoje.ano);
+    for (int i = 0; i < n_emprestimos; ++i) {
+        Emprestimo *e = &emprestimos[i];
+        if (e->status != 1) continue; // só ativos
+        if (comparar_datas(e->data_prev_devolucao, hoje) < 0) {
+            int idx_u = encontrar_usuario_por_matricula(e->matricula_usuario);
+            int idx_l = encontrar_livro_por_codigo(e->codigo_livro);
+            printf("Empréstimo %d | Usuário: %d (%s) | Livro: %d (%s) | Prev. devolução: %02d/%02d/%04d\n",
+                   e->codigo_emprestimo,
+                   e->matricula_usuario,
+                   idx_u != -1 ? usuarios[idx_u].nome : "Usuário removido",
+                   e->codigo_livro,
+                   idx_l != -1 ? livros[idx_l].titulo : "Livro removido",
+                   e->data_prev_devolucao.dia, e->data_prev_devolucao.mes, e->data_prev_devolucao.ano);
+            achou = 1;
+        }
+    }
+    if (!achou) printf("Nenhum empréstimo em atraso.\n");
+}
+
+/* -------------------- Menus -------------------- */
+
+void menu_livros(void) {
+    int opc;
+    do {
+        printf("\n--- MENU LIVROS ---\n");
+        printf("1 - Cadastrar livro\n2 - Listar livros\n3 - Pesquisar por código\n4 - Pesquisar por título/autor\n5 - Busca avançada\n0 - Voltar\nEscolha: ");
+        if (scanf("%d", &opc) != 1) { limpa_buffer(); opc = -1; }
+        limpa_buffer();
+        switch (opc) {
+            case 1: cadastrar_livro(); break;
+            case 2: listar_livros(); break;
+            case 3: pesquisar_livro_por_codigo(); break;
+            case 4: pesquisar_livro_por_titulo_autor(); break;
+            case 5: busca_avancada_livros(); break;
+            case 0: break;
+            default: printf("Opção inválida.\n");
+        }
+    } while (opc != 0);
+}
+
+void menu_usuarios(void) {
+    int opc;
+    do {
+        printf("\n--- MENU USUÁRIOS ---\n");
+        printf("1 - Cadastrar usuário\n2 - Listar usuários\n3 - Pesquisar por matrícula\n4 - Pesquisar por nome\n0 - Voltar\nEscolha: ");
+        if (scanf("%d", &opc) != 1) { limpa_buffer(); opc = -1; }
+        limpa_buffer();
+        switch (opc) {
+            case 1: cadastrar_usuario(); break;
+            case 2: listar_usuarios(); break;
+            case 3: pesquisar_usuario_por_matricula(); break;
+            case 4: pesquisar_usuario_por_nome(); break;
+            case 0: break;
+            default: printf("Opção inválida.\n");
+        }
+    } while (opc != 0);
+}
+
+void menu_emprestimos(void) {
+    int opc;
+    do {
+        printf("\n--- MENU EMPRÉSTIMOS ---\n");
+        printf("1 - Realizar empréstimo\n2 - Realizar devolução\n3 - Listar empréstimos ativos\n4 - Listar todos os empréstimos\n5 - Renovar empréstimo\n0 - Voltar\nEscolha: ");
+        if (scanf("%d", &opc) != 1) { limpa_buffer(); opc = -1; }
+        limpa_buffer();
+        switch (opc) {
+            case 1: realizar_emprestimo(); break;
+            case 2: realizar_devolucao(); break;
+            case 3: listar_emprestimos_ativos(); break;
+            case 4: listar_todos_emprestimos(); break;
+            case 5: renovar_emprestimo(); break;
+            case 0: break;
+            default: printf("Opção inválida.\n");
+        }
+    } while (opc != 0);
+}
+
+void menu_relatorios(void) {
+    int opc;
+    do {
+        printf("\n--- MENU RELATÓRIOS ---\n");
+        printf("1 - Livros mais emprestados\n2 - Usuários com empréstimos em atraso\n0 - Voltar\nEscolha: ");
+        if (scanf("%d", &opc) != 1) { limpa_buffer(); opc = -1; }
+        limpa_buffer();
+        switch (opc) {
+            case 1: relatorio_mais_emprestados(); break;
+            case 2: relatorio_usuarios_atrasados(); break;
+            case 0: break;
+            default: printf("Opção inválida.\n");
+        }
+    } while (opc != 0);
+}
+
+/* -------------------- Main -------------------- */
+
+int main(void) {
+    inicializar_sistema();
+
+    int opc;
+    do {
+        printf("\n=== SISTEMA DE GERENCIAMENTO DE BIBLIOTECA ===\n");
+        printf("1 - Livros\n2 - Usuários\n3 - Empréstimos\n4 - Relatórios\n5 - Salvar e backup (forçar)\n0 - Sair\nEscolha: ");
+        if (scanf("%d", &opc) != 1) { limpa_buffer(); opc = -1; }
+        limpa_buffer();
+        switch (opc) {
+            case 1: menu_livros(); break;
+            case 2: menu_usuarios(); break;
+            case 3: menu_emprestimos(); break;
+            case 4: menu_relatorios(); break;
+            case 5: salvar_arquivos(); printf("Dados salvos e backup realizado.\n"); break;
+            case 0: salvar_arquivos(); printf("Saindo... dados salvos.\n"); break;
+            default: printf("Opção inválida.\n");
+        }
+    } while (opc != 0);
+
+    return 0;
+}
